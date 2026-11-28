@@ -338,6 +338,11 @@ it when possible, and always counts the body bytes received from the ASGI server
 This also supports requests without `Content-Length` and prevents an understated
 header from bypassing the limit.
 
+When limits are nested, for example with `max_body_size` on both the
+application and a route, the strictest limit applies. An inner layer can
+tighten the limit for its own subtree, but it cannot raise it above the outer
+one.
+
 ## GZipMiddleware
 
 Handles GZip responses for any request that includes `"gzip"` in the `Accept-Encoding` header.

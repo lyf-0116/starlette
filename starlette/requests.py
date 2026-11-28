@@ -12,7 +12,7 @@ import anyio
 from starlette._utils import AwaitableOrContextManager, AwaitableOrContextManagerWrapper
 from starlette.datastructures import URL, Address, FormData, Headers, QueryParams, State
 from starlette.exceptions import HTTPException
-from starlette.formparsers import FormParser, MultiPartException, MultiPartParser
+from starlette.formparsers import FormParser, MaxPartSizeExceeded, MultiPartException, MultiPartParser
 from starlette.types import Message, Receive, Scope, Send
 
 if TYPE_CHECKING:
@@ -292,6 +292,10 @@ class Request(HTTPConnection[StateT]):
                             max_part_size=max_part_size,
                         )
                         self._form = await multipart_parser.parse()
+                except MaxPartSizeExceeded as exc:
+                    if "app" in self.scope:
+                        raise HTTPException(status_code=413, detail=exc.message)
+                    raise exc
                 except MultiPartException as exc:
                     if "app" in self.scope:
                         raise HTTPException(status_code=400, detail=exc.message)
@@ -306,6 +310,10 @@ class Request(HTTPConnection[StateT]):
                             max_part_size=max_part_size,
                         )
                         self._form = await form_parser.parse()
+                except MaxPartSizeExceeded as exc:
+                    if "app" in self.scope:
+                        raise HTTPException(status_code=413, detail=exc.message)
+                    raise exc
                 except MultiPartException as exc:
                     if "app" in self.scope:
                         raise HTTPException(status_code=400, detail=exc.message)

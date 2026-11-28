@@ -511,7 +511,7 @@ def test_urlencoded_field_exceeds_max_part_size_raise(
             content=data,
             headers={"Content-Type": "application/x-www-form-urlencoded"},
         )
-        assert res.status_code == 400
+        assert res.status_code == 413
         assert res.text == "Field exceeded maximum size of 1024KB."
 
 
@@ -535,7 +535,7 @@ def test_urlencoded_field_name_exceeds_max_part_size_raise(
             content=data,
             headers={"Content-Type": "application/x-www-form-urlencoded"},
         )
-        assert res.status_code == 400
+        assert res.status_code == 413
         assert res.text == "Field exceeded maximum size of 1024KB."
 
 
@@ -587,7 +587,7 @@ def test_urlencoded_max_part_size_is_customizable(
             content="field=" + "x" * (1024 * 10 + 1),
             headers={"Content-Type": "application/x-www-form-urlencoded"},
         )
-        assert res.status_code == 400
+        assert res.status_code == 413
         assert res.text == "Field exceeded maximum size of 10KB."
 
 
@@ -1001,7 +1001,7 @@ def test_max_part_size_exceeds_limit(
 
     with expectation:
         response = client.post("/", data=multipart_data, headers=headers)  # type: ignore
-        assert response.status_code == 400
+        assert response.status_code == 413
         assert response.text == "Part exceeded maximum size of 1024KB."
 
 
@@ -1041,7 +1041,7 @@ def test_max_part_size_exceeds_custom_limit(
 
     with expectation:
         response = client.post("/", content=multipart_data, headers=headers)
-        assert response.status_code == 400
+        assert response.status_code == 413
         assert response.text == "Part exceeded maximum size of 10KB."
 
 

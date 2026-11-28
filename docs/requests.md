@@ -144,7 +144,8 @@ Signature: `request.form(max_files=1000, max_fields=1000, max_part_size=1024*102
 You can configure the maximum number of fields or files with `max_files` and
 `max_fields`. The `max_part_size` parameter limits the size of each non-file
 field; uploaded files are spooled to temporary storage and are not limited by
-`max_part_size`:
+`max_part_size`. A field or part that exceeds `max_part_size` is rejected with
+a `413 Content Too Large` response:
 
 ```python
 async with request.form(max_files=1000, max_fields=1000, max_part_size=1024*1024):

@@ -70,6 +70,10 @@ class MultiPartException(Exception):
         self.message = message
 
 
+class MaxPartSizeExceeded(MultiPartException):
+    """A form field or part exceeded `max_part_size`."""
+
+
 class FormParser:
     def __init__(
         self,
@@ -98,13 +102,13 @@ class FormParser:
     def on_field_name(self, data: bytes, start: int, end: int) -> None:
         self._current_field_size += end - start
         if self._current_field_size > self.max_part_size:
-            raise MultiPartException(f"Field exceeded maximum size of {int(self.max_part_size / 1024)}KB.")
+            raise MaxPartSizeExceeded(f"Field exceeded maximum size of {int(self.max_part_size / 1024)}KB.")
         self._field_name += data[start:end]
 
     def on_field_data(self, data: bytes, start: int, end: int) -> None:
         self._current_field_size += end - start
         if self._current_field_size > self.max_part_size:
-            raise MultiPartException(f"Field exceeded maximum size of {int(self.max_part_size / 1024)}KB.")
+            raise MaxPartSizeExceeded(f"Field exceeded maximum size of {int(self.max_part_size / 1024)}KB.")
         self._field_value += data[start:end]
 
     def on_field_end(self) -> None:
@@ -170,7 +174,7 @@ class MultiPartParser:
         message_bytes = data[start:end]
         if self._current_part.file is None:
             if len(self._current_part.data) + len(message_bytes) > self.max_part_size:
-                raise MultiPartException(f"Part exceeded maximum size of {int(self.max_part_size / 1024)}KB.")
+                raise MaxPartSizeExceeded(f"Part exceeded maximum size of {int(self.max_part_size / 1024)}KB.")
             self._current_part.data.extend(message_bytes)
         else:
             self._file_parts_to_write.append((self._current_part, message_bytes))

@@ -52,6 +52,7 @@ class RequestBodyLimitResponder:
         self.content_length: int | None = None
         self.total_size = 0
         self.response_started = False
+        self.limit_response_sent = False
 
     @property
     def scope(self) -> Scope:
@@ -70,15 +71,29 @@ class RequestBodyLimitResponder:
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         previous_scope_limit = cast(int | _Missing, scope.get(MAX_BODY_SIZE_SCOPE_KEY, _MISSING))
-        scope[MAX_BODY_SIZE_SCOPE_KEY] = self.max_body_size
 
         active_responder = cast(RequestBodyLimitResponder | None, scope.get(_BODY_LIMIT_RESPONDER_SCOPE_KEY))
         if active_responder is not None:
-            active_responder.max_body_size = self.max_body_size
-            if active_responder.total_size > active_responder.max_body_size:
-                raise _RequestBodyTooLarge
-            return await self.app(scope, receive, send)
+            # Nested limit: the strictest limit applies while this layer runs,
+            # and the outer limit is restored when this layer exits.
+            if isinstance(previous_scope_limit, _Missing):
+                scope[MAX_BODY_SIZE_SCOPE_KEY] = self.max_body_size
+            else:
+                scope[MAX_BODY_SIZE_SCOPE_KEY] = min(previous_scope_limit, self.max_body_size)
+            previous_limit = active_responder.max_body_size
+            active_responder.max_body_size = min(previous_limit, self.max_body_size)
+            try:
+                active_responder.check_limit()
+                await self.app(scope, receive, send)
+            finally:
+                active_responder.max_body_size = previous_limit
+                if isinstance(previous_scope_limit, _Missing):
+                    scope.pop(MAX_BODY_SIZE_SCOPE_KEY, None)
+                else:
+                    scope[MAX_BODY_SIZE_SCOPE_KEY] = previous_scope_limit
+            return
 
+        scope[MAX_BODY_SIZE_SCOPE_KEY] = self.max_body_size
         self._scope = scope
         self._receive = receive
         self._send = send
@@ -90,8 +105,10 @@ class RequestBodyLimitResponder:
         except _RequestBodyTooLarge:
             if self.response_started:
                 raise
-            response = PlainTextResponse("Content Too Large", status_code=413)
-            await response(scope, receive, send)
+            if not self.limit_response_sent:
+                self.limit_response_sent = True
+                response = PlainTextResponse("Content Too Large", status_code=413)
+                await response(scope, receive, send)
         except _RequestBodyLimitResponseSent:
             pass
         finally:
@@ -101,21 +118,29 @@ class RequestBodyLimitResponder:
             else:
                 scope[MAX_BODY_SIZE_SCOPE_KEY] = previous_scope_limit
 
-    async def receive_with_limit(self) -> Message:
-        if self.content_length is not None and self.content_length > self.max_body_size:
+    @property
+    def received_size(self) -> int:
+        # High-water mark combining the declared Content-Length and the bytes
+        # counted so far. It never shrinks, so an exceeded limit stays exceeded.
+        return max(self.content_length or 0, self.total_size)
+
+    def check_limit(self) -> None:
+        if self.received_size > self.max_body_size:
             raise _RequestBodyTooLarge
 
+    async def receive_with_limit(self) -> Message:
+        self.check_limit()
         message = await self.receive()
         if message["type"] == "http.request":
             self.total_size += len(message.get("body", b""))
-            if self.total_size > self.max_body_size:
-                raise _RequestBodyTooLarge
+            self.check_limit()
         return message
 
     async def send_with_limit(self, message: Message) -> None:
         if message["type"] == "http.response.start":
             self.response_started = True
-            if self.content_length is not None and self.content_length > self.max_body_size:
+            if not self.limit_response_sent and self.received_size > self.max_body_size:
+                self.limit_response_sent = True
                 response = PlainTextResponse("Content Too Large", status_code=413)
                 await response(self.scope, self.receive, self.send)
                 raise _RequestBodyLimitResponseSent

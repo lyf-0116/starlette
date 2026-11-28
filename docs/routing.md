@@ -373,20 +373,21 @@ unlimited behavior.
 app = Starlette(
     routes=[
         Route("/", homepage),
-        Route("/upload", upload, methods=["POST"], max_body_size=100 * 1024 * 1024),
+        Route("/avatar", avatar, methods=["POST"], max_body_size=1024 * 1024),
     ],
     max_body_size=10 * 1024 * 1024,
 )
 ```
 
-`Router` and `Mount` also accept `max_body_size`. A limit on an inner route,
-mount, or router overrides the outer limit after routing. This allows an upload
-route to accept a larger body than the rest of the application.
+`Router` and `Mount` also accept `max_body_size`. When limits are nested, the
+strictest limit applies: an inner route, mount, or router can tighten the
+limit for its own subtree, but it cannot raise the limit above the outer one.
+The outer limit is restored once the inner layer finishes, so a stricter route
+does not affect the rest of the request.
 
 Application middleware runs before routing. If such middleware reads the body,
-the application-level limit applies to those bytes before a route can raise the
-limit. Keep the application limit large enough for the largest legitimate route
-when using body-consuming application middleware.
+the application-level limit applies to those bytes, and a route cannot raise
+the limit afterwards.
 
 Starlette counts the actual body bytes received from the ASGI server.
 `Content-Length` is used only to reject an oversized request early and is not

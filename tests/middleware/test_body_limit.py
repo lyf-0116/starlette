@@ -53,9 +53,11 @@ def test_content_length_is_checked_without_reading_body(
     assert response.text == "Content Too Large"
 
 
-def test_route_override_applies_when_middleware_defers_response_start(test_client_factory: TestClientFactory) -> None:
+def test_application_limit_applies_when_middleware_defers_response_start(
+    test_client_factory: TestClientFactory,
+) -> None:
     async def endpoint(request: Request) -> PlainTextResponse:
-        return PlainTextResponse("response")
+        return PlainTextResponse("response")  # pragma: no cover
 
     async def passthrough(request: Request, call_next: Callable[[Request], Awaitable[Response]]) -> Response:
         return await call_next(request)
@@ -68,8 +70,44 @@ def test_route_override_applies_when_middleware_defers_response_start(test_clien
     client = test_client_factory(app)
 
     response = client.post("/", content=b"12345678")
-    assert response.status_code == 200
-    assert response.text == "response"
+    assert response.status_code == 413
+
+
+@pytest.mark.anyio
+async def test_outer_layer_reads_stream_after_stricter_inner_exits() -> None:
+    messages = iter(
+        [
+            {"type": "http.request", "body": b"1234", "more_body": True},
+            {"type": "http.request", "body": b"56", "more_body": False},
+        ]
+    )
+
+    async def receive() -> Message:
+        return next(messages)
+
+    async def endpoint(scope: Scope, receive: Receive, send: Send) -> None:
+        await receive()  # 4 bytes, within the stricter inner limit.
+
+    async def app(scope: Scope, receive: Receive, send: Send) -> None:
+        inner = RequestBodyLimitMiddleware(endpoint, max_body_size=5)
+        await inner(scope, receive, send)
+        # The inner layer exited, so the outer limit applies to the rest of
+        # the stream again. The stream cannot be rewound, but the remaining
+        # bytes must be checked against the restored limit, not the inner one.
+        message = await receive()
+        assert message["body"] == b"56"
+
+    sent: list[Message] = []
+
+    async def send(message: Message) -> None:
+        sent.append(message)  # pragma: no cover
+
+    scope: Scope = {"type": "http", "method": "POST", "path": "/", "headers": []}
+    middleware = RequestBodyLimitMiddleware(app, max_body_size=10)
+
+    await middleware(scope, receive, send)
+
+    assert sent == []
 
 
 @pytest.mark.anyio
@@ -241,6 +279,39 @@ async def test_existing_scope_limit_is_restored() -> None:
     assert scope[MAX_BODY_SIZE_SCOPE_KEY] == 10
 
 
+@pytest.mark.anyio
+async def test_nested_limit_is_strictest_and_restored() -> None:
+    async def receive() -> Message:
+        return {"type": "http.request", "body": b"12345678"}
+
+    observed_limits: list[int] = []
+
+    async def endpoint(scope: Scope, receive: Receive, send: Send) -> None:
+        observed_limits.append(scope[MAX_BODY_SIZE_SCOPE_KEY])
+        await receive()  # 8 bytes exceed the strictest limit of 5.
+
+    async def app(scope: Scope, receive: Receive, send: Send) -> None:
+        inner = RequestBodyLimitMiddleware(endpoint, max_body_size=10)
+        try:
+            await inner(scope, receive, send)
+        except HTTPException:
+            pass
+        observed_limits.append(scope[MAX_BODY_SIZE_SCOPE_KEY])
+
+    sent: list[Message] = []
+
+    async def send(message: Message) -> None:
+        sent.append(message)  # pragma: no cover
+
+    scope: Scope = {"type": "http", "method": "POST", "path": "/", "headers": []}
+    middleware = RequestBodyLimitMiddleware(app, max_body_size=5)
+
+    await middleware(scope, receive, send)
+
+    assert observed_limits == [5, 5]
+    assert MAX_BODY_SIZE_SCOPE_KEY not in scope
+
+
 def test_starlette_limit_applies_before_user_middleware(
     test_client_factory: TestClientFactory,
 ) -> None:
@@ -263,7 +334,7 @@ def test_starlette_limit_applies_before_user_middleware(
     assert response.status_code == 413
 
 
-def test_route_can_raise_application_limit(test_client_factory: TestClientFactory) -> None:
+def test_route_cannot_raise_application_limit(test_client_factory: TestClientFactory) -> None:
     app = Starlette(
         routes=[
             Route("/default", echo, methods=["POST"]),
@@ -277,8 +348,34 @@ def test_route_can_raise_application_limit(test_client_factory: TestClientFactor
     upload_response = client.post("/upload", content=b"12345678")
 
     assert default_response.status_code == 413
-    assert upload_response.status_code == 200
-    assert upload_response.content == b"12345678"
+    assert upload_response.status_code == 413
+
+
+def test_opposite_route_limits_do_not_interfere(test_client_factory: TestClientFactory) -> None:
+    app = Starlette(
+        routes=[
+            Route("/default", echo, methods=["POST"]),
+            Route("/upload", echo, methods=["POST"], max_body_size=64 * 1024 * 1024),
+            Route("/small", echo, methods=["POST"], max_body_size=64 * 1024),
+        ],
+        max_body_size=1024 * 1024,
+    )
+    client = test_client_factory(app)
+
+    big_files = {"file": ("big.bin", b"x" * (5 * 1024 * 1024))}
+    medium_files = {"file": ("medium.bin", b"x" * (512 * 1024))}
+    small_files = {"file": ("small.bin", b"x" * 1024)}
+
+    # A route cannot relax the application limit.
+    assert client.post("/upload", files=big_files).status_code == 413
+    # A stricter route rejects the same body.
+    assert client.post("/small", files=big_files).status_code == 413
+    # The stricter route's limit does not leak into other requests.
+    assert client.post("/default", files=medium_files).status_code == 200
+    assert client.post("/upload", files=medium_files).status_code == 200
+    assert client.post("/small", files=small_files).status_code == 200
+    # The application limit still applies after the stricter route ran.
+    assert client.post("/default", files=big_files).status_code == 413
 
 
 def test_route_can_lower_application_limit(test_client_factory: TestClientFactory) -> None:
@@ -292,7 +389,7 @@ def test_route_can_lower_application_limit(test_client_factory: TestClientFactor
     assert response.status_code == 413
 
 
-def test_mount_can_override_application_limit(test_client_factory: TestClientFactory) -> None:
+def test_mount_cannot_raise_application_limit(test_client_factory: TestClientFactory) -> None:
     app = Starlette(
         routes=[
             Mount(
@@ -306,8 +403,7 @@ def test_mount_can_override_application_limit(test_client_factory: TestClientFac
     client = test_client_factory(app)
 
     response = client.post("/upload/", content=b"12345678")
-    assert response.status_code == 200
-    assert response.content == b"12345678"
+    assert response.status_code == 413
 
 
 def test_router_limit(test_client_factory: TestClientFactory) -> None:
@@ -318,7 +414,7 @@ def test_router_limit(test_client_factory: TestClientFactory) -> None:
     assert response.status_code == 413
 
 
-def test_route_override_survives_shallow_scope_copy(test_client_factory: TestClientFactory) -> None:
+def test_strictest_limit_survives_shallow_scope_copy(test_client_factory: TestClientFactory) -> None:
     class CopyScopeMiddleware:
         def __init__(self, app: ASGIApp) -> None:
             self.app = app
@@ -334,8 +430,7 @@ def test_route_override_survives_shallow_scope_copy(test_client_factory: TestCli
     client = test_client_factory(app)
 
     response = client.post("/", content=b"12345678")
-    assert response.status_code == 200
-    assert response.content == b"12345678"
+    assert response.status_code == 413
 
 
 def test_stricter_route_rejects_body_read_by_middleware(test_client_factory: TestClientFactory) -> None:
