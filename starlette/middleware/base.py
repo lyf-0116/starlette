@@ -201,8 +201,15 @@ class BaseHTTPMiddleware:
         with recv_stream, send_stream:
             async with create_collapsing_task_group() as task_group:
                 response = await self.dispatch_func(request, call_next)
-                await response(scope, wrapped_receive, send)
-                response_sent.set()
+                try:
+                    await response(scope, wrapped_receive, send)
+                finally:
+                    # The downstream side waits on this event before running its
+                    # background tasks after the terminal body message. Set it
+                    # on failure too (e.g. the client disconnected while sending),
+                    # otherwise the inner task group is torn down with the
+                    # billing/cleanup finalization still pending.
+                    response_sent.set()
                 recv_stream.close()
         if app_exc is not None and not exception_already_raised:
             raise app_exc
@@ -238,17 +245,22 @@ class _StreamingResponse(Response):
             }
         )
 
-        should_close_body = True
-        async for chunk in self.body_iterator:
-            if isinstance(chunk, dict):
-                # We got an ASGI message which is not response body (eg: pathsend)
-                should_close_body = False
-                await send(chunk)
-                continue
-            await send({"type": "http.response.body", "body": chunk, "more_body": True})
+        try:
+            should_close_body = True
+            async for chunk in self.body_iterator:
+                if isinstance(chunk, dict):
+                    # We got an ASGI message which is not response body (eg: pathsend)
+                    should_close_body = False
+                    await send(chunk)
+                    continue
+                await send({"type": "http.response.body", "body": chunk, "more_body": True})
 
-        if should_close_body:
-            await send({"type": "http.response.body", "body": b"", "more_body": False})
-
-        if self.background:
-            await self.background()
+            if should_close_body:
+                await send({"type": "http.response.body", "body": b"", "more_body": False})
+        finally:
+            # A dispatch may attach background tasks to the response returned by
+            # `call_next`. Run them on every exit path, shielded from the task
+            # group cancellation that a disconnected client can trigger.
+            if self.background is not None:
+                with anyio.CancelScope(shield=True):
+                    await self.background()

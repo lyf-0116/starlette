@@ -32,5 +32,15 @@ class BackgroundTasks(BackgroundTask):
         self.tasks.append(task)
 
     async def __call__(self) -> None:
+        # Every task must run even if an earlier one fails: billing, cleanup and
+        # other finalization steps are independent and dropping the remaining
+        # tasks would lose side effects. Collect every failure and raise them
+        # together as an ExceptionGroup once all tasks have been attempted.
+        exceptions: list[Exception] = []
         for task in self.tasks:
-            await task()
+            try:
+                await task()
+            except Exception as exc:
+                exceptions.append(exc)
+        if exceptions:
+            raise ExceptionGroup("One or more background tasks failed", exceptions)

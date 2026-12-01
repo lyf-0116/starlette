@@ -262,32 +262,36 @@ class StreamingResponse(Response):
         await send({"type": "http.response.body", "body": b"", "more_body": False})
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] == "websocket":
-            send = self._wrap_websocket_denial_send(send)
-            await self.stream_response(send)
-            if self.background is not None:
-                await self.background()
-            return
-
-        spec_version = tuple(map(int, scope.get("asgi", {}).get("spec_version", "2.0").split(".")))
-
-        if spec_version >= (2, 4):
-            try:
+        try:
+            if scope["type"] == "websocket":
+                send = self._wrap_websocket_denial_send(send)
                 await self.stream_response(send)
-            except OSError:
-                raise ClientDisconnect()
-        else:
-            async with create_collapsing_task_group() as task_group:
+                return
 
-                async def wrap(func: Callable[[], Awaitable[None]]) -> None:
-                    await func()
-                    task_group.cancel_scope.cancel()
+            spec_version = tuple(map(int, scope.get("asgi", {}).get("spec_version", "2.0").split(".")))
 
-                task_group.start_soon(wrap, partial(self.stream_response, send))
-                await wrap(partial(self.listen_for_disconnect, receive))
+            if spec_version >= (2, 4):
+                try:
+                    await self.stream_response(send)
+                except OSError:
+                    raise ClientDisconnect()
+            else:
+                async with create_collapsing_task_group() as task_group:
 
-        if self.background is not None:
-            await self.background()
+                    async def wrap(func: Callable[[], Awaitable[None]]) -> None:
+                        await func()
+                        task_group.cancel_scope.cancel()
+
+                    task_group.start_soon(wrap, partial(self.stream_response, send))
+                    await wrap(partial(self.listen_for_disconnect, receive))
+        finally:
+            # Run the attached background tasks (billing, cleanup, ...) on
+            # every exit path, including a client disconnect or a stream error.
+            # Shield them from cancellation so teardown of a surrounding task
+            # group cannot abort the finalization before it is persisted.
+            if self.background is not None:
+                with anyio.CancelScope(shield=True):
+                    await self.background()
 
 
 class MalformedRangeHeader(Exception):

@@ -11,7 +11,7 @@ import pytest
 from anyio.abc import TaskStatus
 
 from starlette.applications import Starlette
-from starlette.background import BackgroundTask
+from starlette.background import BackgroundTask, BackgroundTasks
 from starlette.middleware import Middleware, _MiddlewareFactory
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 from starlette.requests import ClientDisconnect, Request
@@ -329,6 +329,69 @@ def test_run_background_tasks_raise_exceptions(test_client_factory: TestClientFa
     client = test_client_factory(app)
     with pytest.raises(ValueError, match="TEST"):
         client.get("/")
+
+
+@pytest.mark.anyio
+async def test_streaming_background_tasks_run_when_client_disconnects_through_middleware() -> None:
+    # Regression for the gateway 30s disconnect case: the outer send fails once
+    # the client is gone, BaseHTTPMiddleware must still release `response_sent`
+    # and the downstream StreamingResponse's billing/cleanup tasks must finish
+    # despite the surrounding task group being torn down.
+    events: list[str] = []
+
+    async def billing() -> None:
+        await anyio.sleep(0.02)
+        events.append("billing")
+
+    async def cleanup() -> None:
+        await anyio.sleep(0.02)
+        events.append("cleanup")
+
+    async def export_chunks() -> AsyncGenerator[bytes, None]:
+        while True:
+            await anyio.sleep(0)
+            yield b"export-chunk"
+
+    body = export_chunks()
+
+    async def export_endpoint(_: Request) -> StreamingResponse:
+        tasks = BackgroundTasks()
+        tasks.add_task(billing)
+        tasks.add_task(cleanup)
+        return StreamingResponse(body, background=tasks)
+
+    async def passthrough(
+        request: Request,
+        call_next: RequestResponseEndpoint,
+    ) -> Response:
+        return await call_next(request)
+
+    app = Starlette(
+        middleware=[Middleware(BaseHTTPMiddleware, dispatch=passthrough)],
+        routes=[Route("/", export_endpoint)],
+    )
+
+    scope = {
+        "type": "http",
+        "version": "3",
+        "method": "GET",
+        "path": "/",
+        "headers": [],
+        "asgi": {"spec_version": "2.4"},
+    }
+
+    async def receive() -> Message:
+        raise NotImplementedError("Should not be called for spec 2.4")  # pragma: no cover
+
+    async def send(message: Message) -> None:
+        if message["type"] == "http.response.body" and message.get("more_body", False):
+            raise OSError("Broken pipe")
+
+    with pytest.raises(OSError, match="Broken pipe"):
+        await app(scope, receive, send)
+
+    assert events == ["billing", "cleanup"]
+    await body.aclose()
 
 
 def test_exception_can_be_caught(test_client_factory: TestClientFactory) -> None:

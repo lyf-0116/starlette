@@ -17,7 +17,7 @@ import pytest
 from python_multipart import MultipartParser
 
 from starlette import status
-from starlette.background import BackgroundTask
+from starlette.background import BackgroundTask, BackgroundTasks
 from starlette.datastructures import Headers
 from starlette.requests import ClientDisconnect, Request
 from starlette.responses import FileResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
@@ -904,6 +904,151 @@ async def test_streaming_response_runs_background_on_websocket_scope() -> None:
         "websocket.http.response.body",
         "websocket.http.response.body",
     ]
+
+
+@pytest.mark.anyio
+async def test_streaming_response_runs_background_after_spec24_send_error() -> None:
+    # A gateway closing the connection makes the ASGI server's `send` raise
+    # OSError under spec_version >= 2.4; StreamingResponse turns that into
+    # ClientDisconnect. The attached billing/cleanup tasks must still run.
+    events: list[str] = []
+
+    async def billing() -> None:
+        await anyio.sleep(0)
+        events.append("billing")
+
+    async def cleanup() -> None:
+        await anyio.sleep(0)
+        events.append("cleanup")
+
+    async def receive() -> Message:
+        raise NotImplementedError  # pragma: no cover
+
+    async def send(message: Message) -> None:
+        if message["type"] == "http.response.body" and message.get("more_body", False):
+            raise OSError("connection reset by peer")
+
+    async def stream() -> AsyncGenerator[bytes, None]:
+        while True:
+            await anyio.sleep(0)
+            yield b"chunk"
+
+    background = BackgroundTasks()
+    background.add_task(billing)
+    background.add_task(cleanup)
+    body = stream()
+    response = StreamingResponse(body, background=background)
+
+    with pytest.raises(ClientDisconnect):
+        await response({"type": "http", "asgi": {"spec_version": "2.4"}}, receive, send)
+
+    assert events == ["billing", "cleanup"]
+    await body.aclose()
+
+
+@pytest.mark.anyio
+async def test_streaming_response_runs_background_when_iterator_raises() -> None:
+    events: list[str] = []
+
+    async def cleanup() -> None:
+        events.append("cleanup")
+
+    async def receive() -> Message:
+        await anyio.sleep_forever()
+        raise AssertionError  # pragma: no cover
+
+    async def send(message: Message) -> None:
+        return None
+
+    async def faulty_stream() -> AsyncIterator[bytes]:
+        yield b"ok"
+        raise RuntimeError("export generator died")
+
+    response = StreamingResponse(faulty_stream(), background=BackgroundTask(cleanup))
+
+    with pytest.raises(RuntimeError, match="export generator died"):
+        await response({"type": "http", "asgi": {"spec_version": "2.0"}}, receive, send)
+
+    assert events == ["cleanup"]
+
+
+@pytest.mark.anyio
+async def test_streaming_response_runs_background_after_disconnect_listener() -> None:
+    events: list[str] = []
+    send_blocked = anyio.Event()
+
+    async def receive_disconnect() -> Message:
+        await send_blocked.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message: Message) -> None:
+        if message["type"] == "http.response.body" and message.get("more_body", False):
+            send_blocked.set()
+            await anyio.sleep_forever()
+
+    async def stream() -> AsyncGenerator[bytes, None]:
+        while True:
+            yield b"chunk"
+
+    async def billing() -> None:
+        events.append("billing")
+
+    body = stream()
+    response = StreamingResponse(body, background=BackgroundTask(billing))
+
+    with anyio.fail_after(5):
+        await response(
+            {"type": "http", "asgi": {"spec_version": "2.0"}},
+            receive_disconnect,
+            send,
+        )
+
+    assert events == ["billing"]
+    await body.aclose()
+
+
+@pytest.mark.anyio
+async def test_streaming_response_runs_background_when_outer_cancelled() -> None:
+    events: list[str] = []
+    send_blocked = anyio.Event()
+    background_done = anyio.Event()
+
+    async def receive() -> Message:
+        await anyio.sleep_forever()
+        raise AssertionError  # pragma: no cover
+
+    async def send(message: Message) -> None:
+        if message["type"] == "http.response.body" and message.get("more_body", False):
+            send_blocked.set()
+            await anyio.sleep_forever()
+
+    async def stream() -> AsyncGenerator[bytes, None]:
+        while True:
+            yield b"chunk"
+
+    async def billing() -> None:
+        # Give the shielded finalization a checkpoint so a non-shielded
+        # implementation would be cancelled before recording the result.
+        await anyio.sleep(0.05)
+        events.append("billing")
+        background_done.set()
+
+    body = stream()
+    response = StreamingResponse(body, background=BackgroundTask(billing))
+
+    async with anyio.create_task_group() as task_group:
+        task_group.start_soon(
+            response,
+            {"type": "http", "asgi": {"spec_version": "2.0"}},
+            receive,
+            send,
+        )
+        await send_blocked.wait()
+        task_group.cancel_scope.cancel()
+
+    assert background_done.is_set()
+    assert events == ["billing"]
+    await body.aclose()
 
 
 README = """\

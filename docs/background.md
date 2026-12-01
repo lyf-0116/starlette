@@ -73,6 +73,16 @@ routes = [
 app = Starlette(routes=routes)
 ```
 
-!!! important
-    The tasks are executed in order. In case one of the tasks raises
-    an exception, the following tasks will not get the opportunity to be executed.
+The tasks are executed in order, and every task is attempted even if an earlier
+one raises an exception. This keeps independent finalization steps — such as
+recording a charge and releasing a shared resource — from being skipped when a
+single task fails.
+
+If one or more tasks raise, every exception is collected and re-raised after all
+tasks have run as an `ExceptionGroup` containing each failure, so no error is
+lost and every independent task still gets its chance to execute.
+
+Background tasks attached to a `StreamingResponse` (or to the response produced
+by `BaseHTTPMiddleware`) are also executed when the client disconnects or the
+stream raises, because the finalization runs in a cancellation-shielded
+`finally` block.

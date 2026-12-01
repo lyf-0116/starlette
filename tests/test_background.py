@@ -65,7 +65,7 @@ def test_multiple_tasks(test_client_factory: TestClientFactory) -> None:
     assert TASK_COUNTER == 1 + 2 + 3
 
 
-def test_multi_tasks_failure_avoids_next_execution(
+def test_multi_tasks_failure_runs_remaining_tasks(
     test_client_factory: TestClientFactory,
 ) -> None:
     TASK_COUNTER = 0
@@ -73,7 +73,7 @@ def test_multi_tasks_failure_avoids_next_execution(
     def increment() -> None:
         nonlocal TASK_COUNTER
         TASK_COUNTER += 1
-        if TASK_COUNTER == 1:  # pragma: no branch
+        if TASK_COUNTER == 1:
             raise Exception("task failed")
 
     async def app(scope: Scope, receive: Receive, send: Send) -> None:
@@ -84,6 +84,38 @@ def test_multi_tasks_failure_avoids_next_execution(
         await response(scope, receive, send)
 
     client = test_client_factory(app)
-    with pytest.raises(Exception):
+    with pytest.raises(ExceptionGroup) as exc_info:
         client.get("/")
-    assert TASK_COUNTER == 1
+    # The failing task must not prevent the remaining tasks from running.
+    assert TASK_COUNTER == 2
+    assert len(exc_info.value.exceptions) == 1
+    assert str(exc_info.value.exceptions[0]) == "task failed"
+
+
+def test_multi_tasks_aggregates_all_failures(
+    test_client_factory: TestClientFactory,
+) -> None:
+    TASK_COUNTER = 0
+
+    def failing_task(message: str) -> None:
+        nonlocal TASK_COUNTER
+        TASK_COUNTER += 1
+        raise Exception(message)
+
+    async def app(scope: Scope, receive: Receive, send: Send) -> None:
+        tasks = BackgroundTasks()
+        tasks.add_task(failing_task, message="first failed")
+        tasks.add_task(failing_task, message="second failed")
+        response = Response("tasks initiated", media_type="text/plain", background=tasks)
+        await response(scope, receive, send)
+
+    client = test_client_factory(app)
+    with pytest.raises(ExceptionGroup) as exc_info:
+        client.get("/")
+
+    assert TASK_COUNTER == 2
+    assert len(exc_info.value.exceptions) == 2
+    assert [str(exc) for exc in exc_info.value.exceptions] == [
+        "first failed",
+        "second failed",
+    ]
